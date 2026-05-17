@@ -18,18 +18,17 @@ WANDB_DIR=/tmp/robopianist/ MUJOCO_GL=egl XLA_PYTHON_CLIENT_PREALLOCATE=false CU
     --reduced_action_space \
     --control_timestep 0.05 \
     --n_steps_lookahead 10 \
-    --environment_name "RoboPianist-debug-CMajorScaleTwoHands-v0" \
-    --stretch_factor 1.0 \
+    --environment_name "RoboPianist-debug-SimpleTwinkleTwinkle-v0" \
+    --stretch_factor 1.5 \
     --action_reward_observation \
     --primitive_fingertip_collisions \
-    --eval_episodes 1 \
+    --eval_episodes 10 \
     --camera_id "piano/back" \
     --tqdm_bar \
     --project "robopianist-rl-cuda" \
     --entity "thucsthzl" \
     --mode "online" \
     --eval_only \
-    --checkpoint_path ./results/0.01_entropy/checkpoint_5000000 \
-    --eval_episodes 1 \
-    --connect \
-    --port 5005
+    --checkpoint_path ./results/simple/checkpoint_1280000 \
+    # --connect \
+    # --port 5005

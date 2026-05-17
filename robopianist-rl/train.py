@@ -17,6 +17,7 @@ import dm_env_wrappers as wrappers
 import robopianist.wrappers as robopianist_wrappers
 import socket
 import pickle
+from collections import deque
 
 @dataclass(frozen=True)
 class Args:
@@ -66,6 +67,9 @@ class Args:
     epsilon_greedy: Optional[float] = 0.0
     connect: bool = False
     port: int = 5005
+    domain_randomization: bool = False
+    domain_randomization_range: float = 0.1
+    observation_delay: bool = False
 
 
 def prefix_dict(prefix: str, d: dict) -> dict:
@@ -93,6 +97,19 @@ def get_env(args: Args, record_dir: Optional[Path] = None):
             change_color_on_activation=True,
         ),
     )
+
+    # --- 新增：备份原始关节限位 ---
+    physics = env
+    while hasattr(physics, 'environment'):
+        physics = physics.environment
+    
+    # 将原始范围存入环境对象，方便随时调用
+    env.original_jnt_ranges = physics.physics.model.ptr.jnt_range.copy()
+    env.original_damping = physics.physics.model.dof_damping.copy()
+    env.original_friction = physics.physics.model.geom_friction.copy()
+    env.original_armature = physics.physics.model.dof_armature.copy()
+
+
     if record_dir is not None:
         env = robopianist_wrappers.PianoSoundVideoWrapper(
             environment=env,
@@ -122,6 +139,96 @@ def get_env(args: Args, record_dir: Optional[Path] = None):
     env = wrappers.DmControlWrapper(env)
     return env
 
+def randomize_env(env, perturbation_ratio=0.1):
+    """
+    直接修改底层 MuJoCo 模型的物理参数
+    """
+    # 拿到底层的 mujoco model 和 data
+    # 注意：由于使用了多个 Wrapper，需要递归找到最底层的 dm_control 环境
+    physics = env
+    while hasattr(physics, 'environment'):
+        physics = physics.environment
+    
+    mj_model = physics.physics.model.ptr
+    
+    # 1. 随机化关节阻尼 (Damping)
+    # mj_model.dof_damping 是一个 array，对应所有自由度
+    num_dof = mj_model.nv
+    damping_range = (1.0 - perturbation_ratio, 1.0 + perturbation_ratio) # 原始值的 0.9 到 2 倍
+    mj_model.dof_damping[:] = env.original_damping * np.random.uniform(*damping_range, size=num_dof)
+    
+    # 2. 随机化关节摩擦力 (Armature)
+    armature_range = (1.0 - perturbation_ratio, 1.0 + perturbation_ratio)
+    mj_model.dof_armature[:] = env.original_armature * np.random.uniform(*armature_range, size=num_dof)
+    
+    # 3. 随机化摩擦系数 (Friction)
+    # geom_friction 包含 [sliding, torsional, rolling]
+    friction_range = (1.0 - perturbation_ratio, 1.0 + perturbation_ratio)
+    mj_model.geom_friction[:] = env.original_friction * np.random.uniform(*friction_range, size=mj_model.geom_friction.shape)
+    return 
+
+def randomize_joint_limits(env, perturbation_ratio=0.1):
+    physics = env
+    while hasattr(physics, 'environment'):
+        physics = physics.environment
+    mj_model = physics.physics.model.ptr
+    
+    original_ranges = env.original_jnt_ranges
+    
+    # 定义你要筛选的前缀
+    TARGET_PREFIXES = ("rh_shadow_hand/rh", "lh_shadow_hand/lh")
+    FIXED_THRESHOLD = 0.001 
+    
+    # print("\n--- 正在随机化指定的灵巧手关节 ---")
+    
+    for i in range(mj_model.njnt):
+        # 1. 获取并提取关节名称
+        name_start = mj_model.name_jntadr[i]
+        name = ""
+        idx = name_start
+        while idx < len(mj_model.names) and mj_model.names[idx] != 0:
+            name += chr(mj_model.names[idx])
+            idx += 1
+            
+        # 2. 筛选逻辑：只有以指定前缀开头的关节才会被处理
+        if not name.startswith(TARGET_PREFIXES):
+            continue
+            
+        # 基于备份的原始范围进行随机
+        base_min, base_max = original_ranges[i]
+        range_span = base_max - base_min
+        
+        if range_span < 0.001:
+            continue
+            
+        # 生成基于基准的扰动
+        offset_min = np.random.uniform(-range_span * perturbation_ratio, 0)
+        offset_max = np.random.uniform(0, range_span * perturbation_ratio)
+        
+        mj_model.jnt_range[i][0] = base_min + offset_min
+        mj_model.jnt_range[i][1] = base_max + offset_max
+        
+        # print(f"[{name}] | Range: {base_min:.2f}~{base_max:.2f} -> {mj_model.jnt_range[i][0]:.2f}~{mj_model.jnt_range[i][1]:.2f}")
+
+    physics.physics.forward()
+
+def print_observation_structure(env):
+    # 递归寻找最底层的 dm_control 环境来查看原始字典键值
+    inner_env = env
+    while hasattr(inner_env, 'environment'):
+        if hasattr(inner_env, 'observation_spec') and callable(inner_env.observation_spec):
+            spec = inner_env.observation_spec()
+            if isinstance(spec, dict):
+                print("--- 原始观测字典结构 ---")
+                total_dim = 0
+                for k, v in spec.items():
+                    shape = v.shape
+                    size = np.prod(shape)
+                    total_dim += size
+                    print(f"Key: {k:25} | Shape: {str(shape):10} | Size: {size}")
+                print(f"总维度: {total_dim}")
+        inner_env = inner_env.environment
+
 
 def main(args: Args) -> None:
     
@@ -139,20 +246,30 @@ def main(args: Args) -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
 
-    wandb.init(
-        project=args.project,
-        entity=args.entity or None,
-        tags=(args.tags.split(",") if args.tags else []),
-        notes=args.notes or None,
-        config=asdict(args),
-        mode=args.mode,
-        name=run_name,
-    )
+    if not args.eval_only:
+        wandb.init(
+            project=args.project,
+            entity=args.entity or None,
+            tags=(args.tags.split(",") if args.tags else []),
+            notes=args.notes or None,
+            config=asdict(args),
+            mode=args.mode,
+            name=run_name,
+        )
 
     env = get_env(args)
+    if args.domain_randomization:
+        randomize_env(env, perturbation_ratio=args.domain_randomization_range)
+        randomize_joint_limits(env, perturbation_ratio=args.domain_randomization_range)
+
+    # print_observation_structure(env)
+    # print(f"最终策略输入维度: {env.observation_spec().shape}")
     #print(env.action_spec().name)
     eval_env = get_env(args, record_dir=experiment_dir / "eval")
-
+    if args.domain_randomization:
+        randomize_env(eval_env, perturbation_ratio=args.domain_randomization_range)
+        randomize_joint_limits(eval_env, perturbation_ratio=args.domain_randomization_range)
+    
     spec = specs.EnvironmentSpec.make(env)
     if args.checkpoint_path is None:
         agent = sac.SAC.initialize(
@@ -166,7 +283,14 @@ def main(args: Args) -> None:
     eval_actions = []
     rewards = []
     if args.eval_only:
+        # print(eval_env.action_spec())
+        # 打印 qpos 中每一位对应的关节名称
+        with open(experiment_dir / "joint_names.txt", "w") as f:
+            for i in range(eval_env.physics.model.nq):
+                joint_name = eval_env.physics.model.id2name(i, 'joint')
+                f.write(f"Index {i}: {joint_name}\n")
         if args.connect:
+            assert args.port is not None and args.port > 0
             server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             server_socket.bind(("127.0.0.1", args.port))
             server_socket.listen(1)
@@ -174,7 +298,7 @@ def main(args: Args) -> None:
 
             conn, addr = server_socket.accept()
             print("Connected to server on", args.port)
-        print(eval_env.action_spec())
+        # print(eval_env.action_spec())
         assert args.checkpoint_path is not None
         agent = sac.SAC.load(args.checkpoint_path, args.seed, spec, args.agent_config)
         print(f"Successfully restored agent from {args.checkpoint_path}")
@@ -184,25 +308,29 @@ def main(args: Args) -> None:
         for i in range(args.eval_episodes):
             eval_actions = []
             rewards = []
+            joint_qpos_list = []
             print(f"Evaluating episode {i}...")
             timestep = eval_env.reset()
             while not timestep.last():
                 action = agent.eval_actions(timestep.observation)
-                print(action)
+                joint_qpos = eval_env.physics.data.qpos.copy()
                 if args.connect:
                     data = pickle.dumps({"action": action.tolist(), "terminal": False})
                     conn.sendall(len(data).to_bytes(4, 'big') + data)
                 timestep = eval_env.step(action)
                 rewards.append(timestep.reward)
                 eval_actions.append(action)
+                joint_qpos_list.append(joint_qpos)
         
-            # np.save(experiment_dir / f"actions_{i}.npy", np.array(eval_actions))
+            np.save(experiment_dir / f"actions_{i}.npy", np.array(eval_actions))
+            np.save(experiment_dir / f"joint_qpos_{i}.npy", np.array(joint_qpos_list))
             # np.save(experiment_dir / f"rewards_{i}.npy", np.array(rewards))
-            # print(f"Successfully saved actions_{i}.npy and rewards_{i}.npy")
+            print(f"Successfully saved actions_{i}.npy and joint_qpos_{i}.npy")
         
         return
 
-
+    MAX_DELAY = 10
+    obs_buffer = deque(maxlen=MAX_DELAY + 1)
     replay_buffer = replay.Buffer(
         state_dim=spec.observation_dim,
         action_dim=spec.action_dim,
@@ -214,6 +342,8 @@ def main(args: Args) -> None:
     last_eval_actions = []
 
     timestep = env.reset()
+    for _ in range(MAX_DELAY + 1):
+        obs_buffer.append(timestep.observation)
     replay_buffer.insert(timestep, None)
 
     start_time = time.time()
@@ -223,15 +353,23 @@ def main(args: Args) -> None:
         if i < args.warmstart_steps or rand < args.epsilon_greedy:
             action = spec.sample_action(random_state=env.random_state)
         else:
-            agent, action = agent.sample_actions(timestep.observation)
+            if args.observation_delay:
+                delay = random.randint(0, MAX_DELAY)
+                agent, action = agent.sample_actions(obs_buffer[-delay - 1])
+            else:
+                agent, action = agent.sample_actions(timestep.observation)
         
         # Observe.
         timestep = env.step(action)
+        obs_buffer.append(timestep.observation)
         replay_buffer.insert(timestep, action)
 
         # Reset episode.
         if timestep.last():
             wandb.log(prefix_dict("train", env.get_statistics()), step=i)
+            if args.domain_randomization:
+                randomize_env(env, perturbation_ratio=args.domain_randomization_range)
+                randomize_joint_limits(env, perturbation_ratio=args.domain_randomization_range)
             timestep = env.reset()
             replay_buffer.insert(timestep, None)
 
